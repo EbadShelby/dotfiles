@@ -79,7 +79,6 @@
 ### CLI Utilities
 
 * **drift**        - Terminal ASCII screensaver (also triggered on desktop idle via `swayidle`)
-* **pixtuoid**     - Terminal pixel-art office for AI coding agents
 * **swayidle**     - Idle management daemon for Wayland
 * **swaylock**     - Screen locker for Wayland
 * **fresh**        - An IDE/text editor in your terminal
@@ -144,7 +143,7 @@
 * Upscaler
 * Gradia
 * SimpleScan - docu scanner
-* Decibels - audio player
+* Amberol - audio player
 * Papers - docu viewer
 * Loupe - image viewer
 
