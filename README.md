@@ -78,11 +78,9 @@
 
 ### CLI Utilities
 
-* **drift**        - Terminal ASCII screensaver (also triggered on desktop idle via `swayidle`)
 * **swayidle**     - Idle management daemon for Wayland
 * **swaylock**     - Screen locker for Wayland
 * **fresh**        - An IDE/text editor in your terminal
-* **yazi**         - Blazing fast terminal file manager
 * **snapper**      - Btrfs snapshot and rollback manager
 * **fast-cli**     - network speed test on your terminal
 * **glazepkg**     - view installed tools from different sources in one view
@@ -143,7 +141,7 @@
 * Upscaler
 * Gradia
 * SimpleScan - docu scanner
-* Amberol - audio player
+* Music Gnome - audio player
 * Papers - docu viewer
 * Loupe - image viewer
 
