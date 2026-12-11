@@ -357,7 +357,9 @@ binds {
     Mod+Shift+R { switch-preset-window-height; }
     Mod+Ctrl+R  { reset-window-height; }
 
-    Mod+F { spawn-sh "niri msg action move-window-to-floating; niri msg action set-window-width 100%; niri msg action set-window-height 100%; sleep 0.1; niri msg action center-window"; }
+    Mod+F repeat=false         { spawn "/home/ebadshelby/.local/bin/niri-snap" "full"; }
+    Mod+Alt+Left repeat=false  { spawn "/home/ebadshelby/.local/bin/niri-snap" "left"; }
+    Mod+Alt+Right repeat=false { spawn "/home/ebadshelby/.local/bin/niri-snap" "right"; }
 //     Mod+Shift+F       { maximize-window-to-edges; }
 
     Mod+C       { center-column; }
