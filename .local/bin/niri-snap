@@ -13,12 +13,24 @@ RUNTIME_DIR = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/tmp/niri-snap-{os.get
 STATE_FILE = RUNTIME_DIR / "niri-snap.json"
 LOCK_FILE = RUNTIME_DIR / "niri-snap.lock"
 
-TOLERANCE_PX = 24
+POS_TOL_PX = 36
+WIDTH_TOL_PX = 48
+MIN_FULL_HEIGHT_RATIO = 0.85
+RECENT_SNAP_GRACE_SEC = 0.6
+
 MODES = {
     "full": ({"SetProportion": 100.0}, {"SetProportion": 100.0}, {"SetFixed": 0.0}, {"SetFixed": 0.0}),
     "left": ({"SetProportion": 50.0}, {"SetProportion": 100.0}, {"SetFixed": 0.0}, {"SetFixed": 0.0}),
     "right": ({"SetProportion": 50.0}, {"SetProportion": 100.0}, {"SetProportion": 50.0}, {"SetFixed": 0.0}),
 }
+
+# Centered default size when un-snapping a window that has no smaller saved geometry
+FALLBACK_RESTORE = (
+    {"SetProportion": 70.0},
+    {"SetProportion": 75.0},
+    {"SetProportion": 15.0},
+    {"SetProportion": 12.5},
+)
 
 
 def niri_ipc(request):
@@ -40,6 +52,14 @@ def niri_windows() -> list[dict]:
     return niri_ipc("Windows")["Windows"]
 
 
+def niri_focused_output_size() -> tuple[float, float] | None:
+    out = niri_ipc("FocusedOutput").get("FocusedOutput")
+    logical = (out or {}).get("logical")
+    if not logical:
+        return None
+    return float(logical["width"]), float(logical["height"])
+
+
 def niri_action(name: str, params: dict) -> None:
     niri_ipc({"Action": {name: params}})
 
@@ -58,49 +78,20 @@ def get_geometry(win: dict) -> dict | None:
     }
 
 
-def geom_matches(a: dict | None, b: dict | None, tol: int = TOLERANCE_PX) -> bool:
-    if not a or not b:
+def matches_mode(geom: dict | None, mode: str | None, out_w: float, out_h: float) -> bool:
+    if not geom or mode not in MODES or out_w <= 0 or out_h <= 0:
         return False
-    return (
-        abs(a["x"] - b["x"]) <= tol
-        and abs(a["y"] - b["y"]) <= tol
-        and abs(a["w"] - b["w"]) <= tol
-        and abs(a["h"] - b["h"]) <= tol
-    )
-
-
-def find_window(win_id: int) -> dict | None:
-    for w in niri_windows():
-        if w.get("id") == win_id:
-            return w
-    return None
-
-
-def wait_for_settled_geometry(
-    win_id: int,
-    old_geom: dict | None,
-    expect_size_change: bool,
-    timeout: float = 0.25,
-) -> dict | None:
-    deadline = time.monotonic() + timeout
-    last_geom = old_geom
-    while time.monotonic() < deadline:
-        time.sleep(0.02)
-        win = find_window(win_id)
-        if not win:
-            return None
-        geom = get_geometry(win)
-        if not geom:
-            continue
-        last_geom = geom
-        if old_geom:
-            size_changed = (geom["w"], geom["h"]) != (old_geom["w"], old_geom["h"])
-            pos_changed = abs(geom["x"] - old_geom["x"]) > 1 or abs(geom["y"] - old_geom["y"]) > 1
-            if (expect_size_change and size_changed) or (not expect_size_change and pos_changed):
-                time.sleep(0.03)
-                final_win = find_window(win_id)
-                return get_geometry(final_win) if final_win else geom
-    return last_geom
+    full_h = geom["h"] >= out_h * MIN_FULL_HEIGHT_RATIO
+    if not full_h or geom["y"] > POS_TOL_PX:
+        return False
+    if mode == "full":
+        return geom["x"] <= POS_TOL_PX and geom["w"] >= out_w - WIDTH_TOL_PX
+    half_w = out_w / 2.0
+    if mode == "left":
+        return geom["x"] <= POS_TOL_PX and abs(geom["w"] - half_w) <= WIDTH_TOL_PX
+    if mode == "right":
+        return abs(geom["x"] - half_w) <= WIDTH_TOL_PX and abs(geom["w"] - half_w) <= WIDTH_TOL_PX
+    return False
 
 
 def load_state(live_ids: set[str]) -> dict:
@@ -120,16 +111,15 @@ def save_state(state: dict) -> None:
     os.replace(tmp, STATE_FILE)
 
 
-def apply_snap(
+def dispatch_floating_geometry(
     win_id: int,
     is_floating: bool,
-    mode: str,
-    cur_geom: dict | None,
-    same_size_switch: bool,
-) -> dict | None:
-    w_change, h_change, x_change, y_change = MODES[mode]
-
-    # Send all geometry updates back-to-back over the Unix socket (<1ms total)
+    w_change: dict,
+    h_change: dict,
+    x_change: dict,
+    y_change: dict,
+) -> None:
+    # Send all updates back-to-back over the Unix socket (<1ms total)
     # so width, height, and position animate together in the same frame.
     if not is_floating:
         niri_action("MoveWindowToFloating", {"id": win_id})
@@ -137,28 +127,36 @@ def apply_snap(
     niri_action("SetWindowHeight", {"id": win_id, "change": h_change})
     niri_action("MoveFloatingWindow", {"id": win_id, "x": x_change, "y": y_change})
 
-    return wait_for_settled_geometry(win_id, cur_geom, expect_size_change=not same_size_switch)
 
-
-def restore_window(win_id: int, is_floating: bool, entry: dict) -> None:
-    if not entry.get("was_floating", True):
+def restore_window(
+    win_id: int,
+    is_floating: bool,
+    entry: dict | None,
+    target_mode: str,
+    out_w: float,
+    out_h: float,
+) -> None:
+    if entry and not entry.get("was_floating", True):
         niri_action("MoveWindowToTiling", {"id": win_id})
         return
 
-    orig = entry.get("orig")
-    if not orig:
+    orig = entry.get("orig") if entry else None
+    if orig and not matches_mode(orig, target_mode, out_w, out_h):
+        w = max(1, int(round(orig["w"])))
+        h = max(1, int(round(orig["h"])))
+        x = float(max(0, round(orig["x"])))
+        y = float(max(0, round(orig["y"])))
+        dispatch_floating_geometry(
+            win_id,
+            is_floating,
+            {"SetFixed": w},
+            {"SetFixed": h},
+            {"SetFixed": x},
+            {"SetFixed": y},
+        )
         return
 
-    w = max(1, int(round(orig["w"])))
-    h = max(1, int(round(orig["h"])))
-    x = float(max(0, round(orig["x"])))
-    y = float(max(0, round(orig["y"])))
-
-    if not is_floating:
-        niri_action("MoveWindowToFloating", {"id": win_id})
-    niri_action("SetWindowWidth", {"id": win_id, "change": {"SetFixed": w}})
-    niri_action("SetWindowHeight", {"id": win_id, "change": {"SetFixed": h}})
-    niri_action("MoveFloatingWindow", {"id": win_id, "x": {"SetFixed": x}, "y": {"SetFixed": y}})
+    dispatch_floating_geometry(win_id, is_floating, *FALLBACK_RESTORE)
 
 
 def main() -> int:
@@ -177,6 +175,11 @@ def main() -> int:
         if not win:
             return 0
 
+        out_size = niri_focused_output_size()
+        if not out_size:
+            return 0
+        out_w, out_h = out_size
+
         win_id = win["id"]
         is_floating = bool(win.get("is_floating", False))
         key = str(win_id)
@@ -185,34 +188,43 @@ def main() -> int:
 
         cur_geom = get_geometry(win)
         entry = state.get(key)
-        still_snapped = (
+        entry_mode = entry.get("mode") if entry else None
+        now = time.time()
+        recent = bool(entry and (now - float(entry.get("ts", 0))) < RECENT_SNAP_GRACE_SEC)
+
+        entry_matches_current = (
             entry is not None
             and is_floating
-            and geom_matches(cur_geom, entry.get("snapped"))
+            and (matches_mode(cur_geom, entry_mode, out_w, out_h) or recent)
         )
+        already_in_target = is_floating and matches_mode(cur_geom, target_mode, out_w, out_h)
 
-        if still_snapped and entry.get("mode") == target_mode:
-            restore_window(win_id, is_floating, entry)
+        if (entry_matches_current and entry_mode == target_mode) or already_in_target:
+            restore_window(
+                win_id,
+                is_floating,
+                entry if entry_matches_current else None,
+                target_mode,
+                out_w,
+                out_h,
+            )
             state.pop(key, None)
             save_state(state)
             return 0
 
-        if still_snapped:
+        if entry_matches_current:
             orig = entry.get("orig")
             was_floating = entry.get("was_floating", True)
-            prev_mode = entry.get("mode")
-            same_size_switch = {prev_mode, target_mode} == {"left", "right"}
         else:
             orig = cur_geom
             was_floating = is_floating
-            same_size_switch = False
 
-        snapped_geom = apply_snap(win_id, is_floating, target_mode, cur_geom, same_size_switch)
+        dispatch_floating_geometry(win_id, is_floating, *MODES[target_mode])
         state[key] = {
             "mode": target_mode,
             "was_floating": was_floating,
             "orig": orig,
-            "snapped": snapped_geom,
+            "ts": now,
         }
         save_state(state)
         return 0
